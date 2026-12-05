@@ -1,0 +1,1261 @@
+openapi: 3.1.0
+info:
+  title: TPS Agent API
+  version: 1.0.0
+  summary: Contrato HTTP do agente local do TPS para o app Android e integracoes.
+  description: |
+    API local do TPS para auditoria defensiva. O agente roda no Termux, em um PC
+    da casa ou em um servidor pessoal e executa as mesmas ferramentas do CLI
+    (`audit`, `scan`, `discover`, `web`, `dns`, `tls`, `whois`, `cve`,
+    `assistant` e `connectors`).
+
+    Principios de seguranca:
+
+    - O agente escuta em `127.0.0.1` por padrao. Para acesso remoto, use
+      Tailscale/VPN e nunca exponha a porta publicamente.
+    - Toda requisicao, exceto `/health`, exige `Authorization: Bearer <token>`.
+    - O escopo e validado no servidor antes de qualquer ferramenta. Loopback e
+      redes privadas sao permitidos automaticamente; alvos publicos exigem
+      entrada em `/v1/scope` com motivo.
+    - As ferramentas sao defensivas. Nao existe endpoint de exploit, brute force,
+      captura de credenciais ou persistencia.
+    - Segredos de conectores vem de variaveis de ambiente do agente; nunca sao
+      gravados nem devolvidos pela API.
+
+    Codigos de erro: `400` requisicao invalida, `401` token ausente/invalido,
+    `403` alvo fora do escopo, `404` recurso inexistente, `409` conflito de
+    estado, `429` limite de requisicoes, `500` falha interna, `502` falha de
+    dependencia externa (ex: NVD).
+  contact:
+    name: TPS
+    url: https://github.com/
+  license:
+    name: MIT
+
+servers:
+  - url: http://127.0.0.1:8787
+    description: Agente local no Termux/Android (padrao)
+  - url: http://100.64.0.1:8787
+    description: Exemplo de acesso via Tailscale (ajuste o IP)
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: Sistema
+    description: Diagnostico e capacidades do agente.
+  - name: Escopo
+    description: Allowlist de alvos externos autorizados.
+  - name: Auditorias
+    description: Auditoria do proprio dispositivo e rede local.
+  - name: Varreduras
+    description: Portas, servicos e descoberta de hosts.
+  - name: Web e DNS
+    description: Analise passiva de HTTP, TLS, DNS e WHOIS.
+  - name: Vulnerabilidades
+    description: Consulta ao NVD (somente leitura).
+  - name: Assistente
+    description: Base de conhecimento local + LLM opcional.
+  - name: Conectores
+    description: Catalogo de apps, configuracao MCP e notificacoes.
+  - name: Relatorios
+    description: Historico e relatorios de execucao.
+  - name: Ferramentas
+    description: Catalogo de ferramentas do ambiente.
+
+paths:
+  /health:
+    get:
+      tags: [Sistema]
+      operationId: getHealth
+      summary: Status do agente
+      security: []
+      responses:
+        "200":
+          description: Agente ativo.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+
+  /v1/scope:
+    get:
+      tags: [Escopo]
+      operationId: listScope
+      summary: Lista alvos autorizados explicitamente
+      responses:
+        "200":
+          description: Entradas da allowlist.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ScopeEntry"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      tags: [Escopo]
+      operationId: createScope
+      summary: Autoriza um alvo externo
+      description: |
+        Registra host, IP ou faixa CIDR com motivo. O motivo e obrigatorio e
+        fica gravado com data. Alvos de loopback/rede privada nao precisam de
+        autorizacao e retornam `409`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScopeCreate"
+      responses:
+        "201":
+          description: Alvo autorizado.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopeEntry"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /v1/scope/{target}:
+    delete:
+      tags: [Escopo]
+      operationId: deleteScope
+      summary: Revoga a autorizacao de um alvo
+      parameters:
+        - name: target
+          in: path
+          required: true
+          description: Host, IP ou CIDR exatamente como registrado (URL-encoded).
+          schema:
+            type: string
+          example: lab.exemplo.net
+      responses:
+        "200":
+          description: Resultado da revogacao.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ScopeRemoved"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/audits/device:
+    post:
+      tags: [Auditorias]
+      operationId: auditDevice
+      summary: Audita o proprio dispositivo Android/Termux
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AuditDeviceRequest"
+      responses:
+        "200":
+          description: Resultado da auditoria.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/netinfo:
+    post:
+      tags: [Auditorias]
+      operationId: getNetinfo
+      summary: Interfaces, rotas, DNS e sockets locais
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NetinfoRequest"
+      responses:
+        "200":
+          description: Resultado da inspecao local.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/discover:
+    post:
+      tags: [Varreduras]
+      operationId: discoverHosts
+      summary: Descobre hosts ativos em faixa privada
+      description: Aceita no maximo /24 em IPv4 e /120 em IPv6.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DiscoverRequest"
+      responses:
+        "200":
+          description: Resultado da descoberta.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/scans:
+    post:
+      tags: [Varreduras]
+      operationId: createScan
+      summary: Varre portas e servicos de um alvo autorizado
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ScanRequest"
+      responses:
+        "200":
+          description: Resultado da varredura.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/web-audits:
+    post:
+      tags: [Web e DNS]
+      operationId: createWebAudit
+      summary: Audita cabecalhos, cookies e TLS de uma URL
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WebAuditRequest"
+      responses:
+        "200":
+          description: Resultado da auditoria web.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/dns-audits:
+    post:
+      tags: [Web e DNS]
+      operationId: createDnsAudit
+      summary: Audita DNS do dominio (SPF, DMARC, DKIM, DNSSEC, CAA)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DnsAuditRequest"
+      responses:
+        "200":
+          description: Resultado da auditoria DNS.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/tls-audits:
+    post:
+      tags: [Web e DNS]
+      operationId: createTlsAudit
+      summary: Audita certificado, protocolos e cifras TLS
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TlsAuditRequest"
+      responses:
+        "200":
+          description: Resultado da auditoria TLS.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/whois:
+    post:
+      tags: [Web e DNS]
+      operationId: lookupWhois
+      summary: Consulta WHOIS/RDAP de um dominio
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WhoisRequest"
+      responses:
+        "200":
+          description: Resultado da consulta.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /v1/cves:
+    get:
+      tags: [Vulnerabilidades]
+      operationId: searchCves
+      summary: Consulta CVEs no NVD
+      parameters:
+        - name: q
+          in: query
+          required: false
+          description: Produto, versao ou CPE. Obrigatorio se `from_scan=false`.
+          schema:
+            type: string
+          example: openssh 9.6
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
+            default: 8
+        - name: from_scan
+          in: query
+          required: false
+          description: Usa as versoes identificadas no ultimo scan.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Resultado da consulta.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /v1/assistant:
+    post:
+      tags: [Assistente]
+      operationId: askAssistant
+      summary: Pergunta ao assistente defensivo
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AssistantRequest"
+      responses:
+        "200":
+          description: Resposta do assistente.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssistantResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/tools:
+    get:
+      tags: [Ferramentas]
+      operationId: listTools
+      summary: Catalogo de ferramentas e status de instalacao
+      parameters:
+        - name: category
+          in: query
+          schema:
+            type: string
+          example: web
+        - name: group
+          in: query
+          schema:
+            type: string
+          example: base
+        - name: risk
+          in: query
+          schema:
+            $ref: "#/components/schemas/ToolRisk"
+        - name: installed
+          in: query
+          schema:
+            type: boolean
+        - name: missing
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Ferramentas filtradas.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Tool"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/connectors:
+    get:
+      tags: [Conectores]
+      operationId: listConnectors
+      summary: Lista o catalogo de conectores
+      parameters:
+        - name: category
+          in: query
+          schema:
+            type: string
+          example: mensageria
+        - name: q
+          in: query
+          description: Busca por id, nome, descricao, API ou recurso.
+          schema:
+            type: string
+        - name: official
+          in: query
+          description: Somente conectores com MCP oficial.
+          schema:
+            type: boolean
+            default: false
+        - name: notifier
+          in: query
+          description: Somente conectores que enviam relatorio.
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Conectores encontrados.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Connector"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/connectors/{id}:
+    get:
+      tags: [Conectores]
+      operationId: getConnector
+      summary: Detalha um conector
+      parameters:
+        - $ref: "#/components/parameters/ConnectorId"
+      responses:
+        "200":
+          description: Dados do conector.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Connector"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/connectors/{id}/enable:
+    post:
+      tags: [Conectores]
+      operationId: enableConnector
+      summary: Habilita um conector no estado local
+      parameters:
+        - $ref: "#/components/parameters/ConnectorId"
+      responses:
+        "200":
+          description: Lista atualizada de conectores habilitados.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnabledList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/connectors/{id}/disable:
+    post:
+      tags: [Conectores]
+      operationId: disableConnector
+      summary: Desabilita um conector
+      parameters:
+        - $ref: "#/components/parameters/ConnectorId"
+      responses:
+        "200":
+          description: Lista atualizada de conectores habilitados.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnabledList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/connectors/{id}/mcp:
+    get:
+      tags: [Conectores]
+      operationId: getConnectorMcp
+      summary: Gera a configuracao MCP do conector
+      description: |
+        Devolve o bloco pronto para OpenCode, Claude Desktop ou Cursor. Se o
+        conector nao tiver MCP catalogado, retorna `404` com a URL de busca do
+        registry oficial em `detail`.
+      parameters:
+        - $ref: "#/components/parameters/ConnectorId"
+        - name: client
+          in: query
+          schema:
+            type: string
+            enum: [opencode, claude, cursor]
+            default: opencode
+      responses:
+        "200":
+          description: Bloco de configuracao MCP.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/McpConfig"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/connectors/{id}/notify:
+    post:
+      tags: [Conectores]
+      operationId: notifyConnector
+      summary: Envia um relatorio pelo conector
+      description: |
+        Envia o ultimo relatorio ou o arquivo indicado em `file`. Use
+        `dry_run=true` para conferir o payload sem enviar. Segredos vem das
+        variaveis de ambiente do agente.
+      parameters:
+        - $ref: "#/components/parameters/ConnectorId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NotifyRequest"
+      responses:
+        "200":
+          description: Resultado do envio ou do dry-run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotifyResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /v1/runs:
+    get:
+      tags: [Relatorios]
+      operationId: listRuns
+      summary: Lista execucoes anteriores
+      parameters:
+        - name: tool
+          in: query
+          schema:
+            type: string
+          example: scan
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 20
+      responses:
+        "200":
+          description: Execucoes encontradas, mais recentes primeiro.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RunSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /v1/runs/{id}:
+    get:
+      tags: [Relatorios]
+      operationId: getRun
+      summary: Detalha uma execucao
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      responses:
+        "200":
+          description: Dados completos da execucao.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/runs/{id}/report:
+    get:
+      tags: [Relatorios]
+      operationId: getRunReport
+      summary: Relatorio em Markdown
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      responses:
+        "200":
+          description: Relatorio Markdown.
+          content:
+            text/markdown:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /v1/runs/{id}/findings:
+    get:
+      tags: [Relatorios]
+      operationId: getRunFindings
+      summary: Achados da execucao em JSON
+      parameters:
+        - $ref: "#/components/parameters/RunId"
+      responses:
+        "200":
+          description: Dados estruturados da execucao.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: |
+        Token gerado no primeiro `tps serve`. Guarde no Keystore/armazenamento
+        seguro do app. O token nunca deve ser enviado por rede publica sem TLS
+        ou tunel (Tailscale/WireGuard/SSH).
+
+  parameters:
+    ConnectorId:
+      name: id
+      in: path
+      required: true
+      description: Identificador do conector no catalogo.
+      schema:
+        type: string
+      examples:
+        whatsapp:
+          value: whatsapp
+        github:
+          value: github
+    RunId:
+      name: id
+      in: path
+      required: true
+      description: Identificador da execucao (nome da pasta em `runs/`).
+      schema:
+        type: string
+      example: 20261205T131500Z-scan-192-168-0-12
+
+  responses:
+    BadRequest:
+      description: Requisicao invalida.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Token ausente ou invalido.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: Alvo fora do escopo autorizado.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: target_out_of_scope
+            message: Alvo publico sem autorizacao. Use POST /v1/scope com motivo.
+            target: 203.0.113.50
+    NotFound:
+      description: Recurso nao encontrado.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: Conflito com o estado atual.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    BadGateway:
+      description: Falha em dependencia externa.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    Health:
+      type: object
+      required: [status, version]
+      properties:
+        status:
+          type: string
+          enum: [ok, degraded]
+        version:
+          type: string
+          example: 0.2.0
+        tools:
+          type: object
+          additionalProperties:
+            type: boolean
+          description: Presenca de binarios opcionais (nmap, ss, openssl, msfconsole).
+        scope_entries:
+          type: integer
+          minimum: 0
+
+    Severity:
+      type: string
+      enum: [critical, high, medium, low, info]
+
+    Finding:
+      type: object
+      required: [id, title, severity, detail, evidence, recommendation, refs]
+      properties:
+        id:
+          type: string
+          example: web-01
+        title:
+          type: string
+          example: Content-Security-Policy ausente
+        severity:
+          $ref: "#/components/schemas/Severity"
+        detail:
+          type: string
+        evidence:
+          type: string
+        recommendation:
+          type: string
+        refs:
+          type: array
+          items:
+            type: string
+            format: uri
+
+    Run:
+      type: object
+      required: [tool, target, started, findings, raw, notes, artifacts]
+      properties:
+        id:
+          type: string
+          description: Identificador da execucao persistida (opcional na resposta sincrona).
+          example: 20261205T131500Z-scan-192-168-0-12
+        tool:
+          type: string
+          example: scan
+        target:
+          type: string
+          example: 192.168.0.12
+        started:
+          type: string
+          format: date-time
+        findings:
+          type: array
+          items:
+            $ref: "#/components/schemas/Finding"
+        raw:
+          type: object
+          additionalProperties: true
+        notes:
+          type: array
+          items:
+            type: string
+        artifacts:
+          type: array
+          items:
+            type: string
+        report:
+          type: string
+          description: Caminho do relatorio Markdown no agente.
+      examples:
+        - tool: web
+          target: https://meusite.local
+          started: "2026-12-05T13:10:36Z"
+          findings:
+            - id: web-01
+              title: Content-Security-Policy ausente
+              severity: medium
+              detail: Sem CSP, a mitigacao de XSS fica reduzida.
+              evidence: ""
+              recommendation: Defina uma CSP restritiva.
+              refs: [https://cheatsheetseries.owasp.org/cheatsheets/Content_Security_Policy_Cheat_Sheet.html]
+          raw: {}
+          notes: []
+          artifacts: []
+
+    RunSummary:
+      type: object
+      required: [id, tool, target, started, findings_count, counts]
+      properties:
+        id:
+          type: string
+        tool:
+          type: string
+        target:
+          type: string
+        started:
+          type: string
+          format: date-time
+        findings_count:
+          type: integer
+          minimum: 0
+        counts:
+          type: object
+          required: [critical, high, medium, low, info]
+          properties:
+            critical: {type: integer, minimum: 0}
+            high: {type: integer, minimum: 0}
+            medium: {type: integer, minimum: 0}
+            low: {type: integer, minimum: 0}
+            info: {type: integer, minimum: 0}
+
+    ScopeEntry:
+      type: object
+      required: [target, kind, ips, reason, added_at]
+      properties:
+        target:
+          type: string
+          example: lab.exemplo.net
+        kind:
+          type: string
+          enum: [host, ip, cidr]
+        ips:
+          type: array
+          items:
+            type: string
+        reason:
+          type: string
+          minLength: 8
+        added_at:
+          type: string
+          format: date-time
+
+    ScopeCreate:
+      type: object
+      required: [target, reason]
+      properties:
+        target:
+          type: string
+          description: Host, IP ou CIDR.
+          example: lab.exemplo.net
+        reason:
+          type: string
+          minLength: 8
+          description: Base da autorizacao (propriedade, contrato, laboratorio).
+          example: VM do meu laboratorio, autorizacao escrita em 2026-12-05
+
+    ScopeRemoved:
+      type: object
+      required: [removed]
+      properties:
+        removed:
+          type: integer
+          minimum: 0
+
+    AuditDeviceRequest:
+      type: object
+      properties:
+        include_updates:
+          type: boolean
+          default: false
+          description: Consulta pacotes Termux desatualizados (mais lento).
+
+    NetinfoRequest:
+      type: object
+      properties:
+        public:
+          type: boolean
+          default: false
+          description: Consulta o IP publico do proprio enlace.
+
+    DiscoverRequest:
+      type: object
+      required: [cidr]
+      properties:
+        cidr:
+          type: string
+          example: 192.168.0.0/24
+
+    ScanRequest:
+      type: object
+      required: [target]
+      properties:
+        target:
+          type: string
+          example: 192.168.0.12
+        ports:
+          type: string
+          description: Lista de portas (`22,80,443`) ou faixa (`1-1000`).
+          example: 1-10000
+        top_ports:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: Quantidade de portas mais comuns.
+        nse_safe:
+          type: boolean
+          default: false
+          description: Executa scripts NSE da categoria `safe`.
+
+    WebAuditRequest:
+      type: object
+      required: [url]
+      properties:
+        url:
+          type: string
+          format: uri
+          example: https://meusite.local
+        insecure:
+          type: boolean
+          default: false
+          description: Nao valida o certificado TLS (somente laboratorio).
+
+    DnsAuditRequest:
+      type: object
+      required: [target]
+      properties:
+        target:
+          type: string
+          example: meusite.com
+
+    TlsAuditRequest:
+      type: object
+      required: [target]
+      properties:
+        target:
+          type: string
+          example: meusite.com
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          default: 443
+
+    WhoisRequest:
+      type: object
+      required: [target]
+      properties:
+        target:
+          type: string
+          example: meusite.com
+
+    AssistantRequest:
+      type: object
+      required: [question]
+      properties:
+        question:
+          type: string
+          minLength: 1
+          example: como endurecer SSH no Termux?
+        use_llm:
+          type: boolean
+          default: true
+          description: Se false, usa somente a base de conhecimento local.
+        k:
+          type: integer
+          minimum: 1
+          maximum: 10
+          default: 4
+          description: Trechos de contexto recuperados.
+
+    AssistantResponse:
+      type: object
+      required: [answer, backend, sources, commands]
+      properties:
+        answer:
+          type: string
+        backend:
+          type: string
+          enum: [local, ollama, openai]
+        model:
+          type: [string, "null"]
+        sources:
+          type: array
+          items:
+            type: string
+        commands:
+          type: array
+          items:
+            type: string
+          description: Comandos TPS sugeridos. O agente nao os executa sozinho.
+
+    ToolRisk:
+      type: string
+      enum: [passive, safe, intrusive, exploit]
+
+    Tool:
+      type: object
+      required: [key, name, category, binary, description, install, risk, root, note, installed]
+      properties:
+        key:
+          type: string
+          example: nmap
+        name:
+          type: string
+          example: Nmap
+        category:
+          type: string
+          example: recon
+        binary:
+          type: string
+        description:
+          type: string
+        install:
+          type: array
+          items:
+            type: string
+        risk:
+          $ref: "#/components/schemas/ToolRisk"
+        root:
+          type: boolean
+        note:
+          type: string
+        installed:
+          type: boolean
+
+    Connector:
+      type: object
+      required: [id, name, category, description, official_site, docs, api, auth, capabilities, risk]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        category:
+          type: string
+          example: mensageria
+        description:
+          type: string
+        official_site:
+          type: string
+          format: uri
+        docs:
+          type: string
+          format: uri
+        api:
+          type: string
+        auth:
+          type: array
+          items:
+            type: string
+        capabilities:
+          type: array
+          items:
+            type: string
+        mcp:
+          oneOf:
+            - $ref: "#/components/schemas/ConnectorMCP"
+            - type: "null"
+        notify:
+          oneOf:
+            - $ref: "#/components/schemas/ConnectorNotify"
+            - type: "null"
+        risk:
+          type: string
+          enum: [baixo, medio, alto]
+        notes:
+          type: string
+
+    ConnectorMCP:
+      type: object
+      required: [name, url, official, transport]
+      properties:
+        name:
+          type: string
+        url:
+          type: string
+          format: uri
+        official:
+          type: boolean
+          description: true para MCP oficial; false para comunidade.
+        transport:
+          type: string
+          enum: [stdio, http, sse]
+        endpoint:
+          type: string
+          format: uri
+        command:
+          type: [array, "null"]
+          items:
+            type: string
+        env:
+          type: array
+          items:
+            type: string
+        notes:
+          type: string
+
+    ConnectorNotify:
+      type: object
+      required: [kind, env]
+      properties:
+        kind:
+          type: string
+          enum: [telegram, slack, discord, whatsapp, webhook]
+        env:
+          type: array
+          minItems: 1
+          items:
+            type: string
+
+    McpConfig:
+      type: object
+      description: Bloco de configuracao pronto para colar no cliente MCP.
+      additionalProperties: true
+      example:
+        mcp:
+          notion:
+            type: remote
+            url: https://mcp.notion.com/mcp
+            enabled: true
+
+    EnabledList:
+      type: object
+      required: [enabled]
+      properties:
+        enabled:
+          type: array
+          items:
+            type: string
+          example: [github, notion]
+
+    NotifyRequest:
+      type: object
+      properties:
+        file:
+          type: string
+          description: Caminho de um relatorio no agente. Sem valor, usa o ultimo.
+        dry_run:
+          type: boolean
+          default: false
+
+    NotifyResult:
+      type: object
+      required: [connector]
+      properties:
+        connector:
+          type: string
+        dry_run:
+          type: boolean
+        url:
+          type: string
+          description: Destino seguro (token mascarado) no dry-run.
+        payload:
+          type: object
+          additionalProperties: true
+        status:
+          type: integer
+        ok:
+          type: boolean
+        response:
+          type: string
+
+    Error:
+      type: object
+      required: [error, message]
+      properties:
+        error:
+          type: string
+          example: target_out_of_scope
+        message:
+          type: string
+        target:
+          type: string
+
+x-tps-scope-policy:
+  auto_allowed:
+    - 127.0.0.0/8
+    - ::1/128
+    - 10.0.0.0/8
+    - 172.16.0.0/12
+    - 192.168.0.0/16
+    - 169.254.0.0/16
+    - fc00::/7
+    - fe80::/10
+  blocked_by_default:
+    - Public IPv4/IPv6
+    - CGNAT 100.64.0.0/10
+    - Multicast
+  explicit_authorization_required: true
+  max_discovery_prefix_ipv4: 24
+  max_discovery_prefix_ipv6: 120
